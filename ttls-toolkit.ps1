@@ -1,9 +1,10 @@
 <#
 .SYNOPSIS
-    Modular patcher & diagnostics toolkit (v2.0.1) for TikTok LIVE Studio.
+    Modular patcher & diagnostics toolkit (v2.0.2) for TikTok LIVE Studio.
     Core fix eliminates the recurring 60-second ls_config.GetMonitorInfos freeze;
-    optional modules disable AISDK_Server.exe GPU/respawn and block silent background
-    auto-updates, plus safe Windows 11 .json MIME and TTStore config diagnostics/repair.
+    optional modules disable AISDK_Server.exe GPU/respawn and block automatic updates
+    (both forced startup and background), plus safe Windows 11 .json MIME and TTStore
+    config diagnostics/repair.
 
 .DESCRIPTION
     All JavaScript patch modules target ONLY main-bundle.js using dynamic, update-proof
@@ -15,8 +16,12 @@
       1. Freeze60s (Core)         - Changes hardcoded 60s GetMonitorInfos setInterval -> 216e5 (6h).
       2. DisableAISDK (Opt-in)    - Routes AISDK native loader to built-in no-op stub so
                                     AISDK_Server.exe / ggml-vulkan.dll never spawns or respawns.
-      3. BlockSilentUpdate (Opt-in) - Blocks background polling & --back-update silent overwrites
-                                    while preserving manual updates (--front-update).
+      3. BlockAutoUpdate (Opt-in) - Short-circuits UpdateService.checkUpdate() so neither forced
+                                    startup updates (--front-update) nor 5-min background polling
+                                    (--back-update) run or wipe patches; also clears any pre-staged
+                                    pending update (need_update=true) in launcher_config.json.
+                                    Toggle OFF or press [R] whenever you want to update (e.g., if
+                                    TikTok requires a newer minimum version to Go LIVE).
       4. Diagnostics & Repair     - External read-only checks + repair for Win11 .json MIME
                                     registry blank-UI bug and TTStore config backup/restore
                                     (strictly allowlisted to services.json & localStore.json;
@@ -45,10 +50,10 @@
     Toggle OFF the AISDK_Server.exe kill-switch module (restore stock AISDK loader bytes).
 
 .PARAMETER BlockSilentUpdate
-    Opt-in switch: enable the Block Silent Background Auto-Updates module.
+    Opt-in switch (alias: -BlockAutoUpdate): block all automatic updates (startup & background).
 
 .PARAMETER AllowSilentUpdate
-    Toggle OFF the Block Silent Background Auto-Updates module.
+    Toggle OFF automatic update blocking (alias: -AllowAutoUpdate).
 
 .PARAMETER DisableFreeze60s
     Toggle OFF the 60s freeze fix module individually (restores original timer interval).
@@ -70,7 +75,7 @@
 
 .EXAMPLE
     .\ttls-toolkit.ps1
-    Launches the interactive v2.0.1 menu.
+    Launches the interactive v2.0.2 menu.
 
 .EXAMPLE
     .\ttls-toolkit.ps1 -Check
@@ -78,7 +83,7 @@
 
 .EXAMPLE
     .\ttls-toolkit.ps1 -All
-    Applies all 3 JS patch modules atomically (shorthand for -Apply -DisableAISDK -BlockSilentUpdate).
+    Applies all 3 JS patch modules atomically (shorthand for -Apply -DisableAISDK -BlockAutoUpdate).
 #>
 
 [CmdletBinding()]
@@ -91,7 +96,9 @@ param(
 
     [switch]$DisableAISDK,
     [switch]$EnableAISDK,
+    [Alias('BlockAutoUpdate')]
     [switch]$BlockSilentUpdate,
+    [Alias('AllowAutoUpdate')]
     [switch]$AllowSilentUpdate,
     [switch]$DisableFreeze60s,
 
@@ -108,10 +115,11 @@ $ErrorActionPreference = 'Stop'
 # ==============================================================================
 # Constants
 # ==============================================================================
-$SCRIPT_VERSION      = '2.0.1'
+$SCRIPT_VERSION      = '2.0.2'
 $PATCHED_INTERVAL    = '216e5'          # 21,600,000 ms = 6 hours (< 2^31-1 ms limit)
 $TAG_AISDK_OFF       = '/*TTLS_FIX_AISDK_OFF*/'
-$TAG_NO_SILENT_UPD   = '/*TTLS_FIX_NO_SILENT_UPDATE*/'
+$TAG_NO_UPDATE       = '/*TTLS_FIX_NO_UPDATE*/'
+$TAG_NO_SILENT_UPD   = '/*TTLS_FIX_NO_SILENT_UPDATE*/' # Legacy v2.0.x marker (migrated/cleaned cleanly)
 $MAX_BUNDLE_BYTES    = 50 * 1024 * 1024 # 50 MB safety cap (real main-bundle.js is ~7-10 MB)
 $TTSTORE_ALLOWLIST   = @('services.json', 'localStore.json')
 $TTSTORE_BACKUP_DIR  = '_ttls_fix_backups'
@@ -1428,10 +1436,13 @@ function Analyze-ModuleDisableAISDK {
 }
 
 # ==============================================================================
-# MODULE 3: BlockSilentUpdate - Block Silent Background Auto-Updates Only (Opt-in)
-#   Zero hardcoded minified identifiers; preserves manual updates (--front-update).
-#   Site A: startPollingUpdateCheck() -> early return (blocks background polling/download).
-#   Site B: async silentInstall(<p>)  -> if(<p>)return; (blocks --back-update only).
+# MODULE 3: BlockAutoUpdate (CLI: -BlockSilentUpdate / -BlockAutoUpdate)
+#   Blocks ALL automatic updates (forced startup --front-update AND 5-min
+#   background --back-update polling) by short-circuiting UpdateService.checkUpdate()
+#   at entry: /*TTLS_FIX_NO_UPDATE*/return!1;
+#   Zero hardcoded minified identifiers; strict unique-match gate (count == 1).
+#   Also detects and cleanly migrates/strips legacy /*TTLS_FIX_NO_SILENT_UPDATE*/
+#   markers from v2.0.0/v2.0.1 bundles so no stale markers remain.
 # ==============================================================================
 function Analyze-ModuleBlockSilentUpdate {
     param([Parameter(Mandatory = $true)][string]$Text)
@@ -1440,103 +1451,48 @@ function Analyze-ModuleBlockSilentUpdate {
     $sw    = [System.Diagnostics.Stopwatch]::StartNew()
 
     $report = [ordered]@{
-        Module             = 'BlockSilentUpdate'
-        DisplayName        = 'Block Silent Background Auto-Updates (Opt-in)'
-        Status             = 'Unknown'   # Unpatched | Patched | Partial | NotFound | Ambiguous
-        Reason             = ''
-        PollMatchCount     = 0
-        InstallMatchCount  = 0
-        BgFlagParam        = $null
-        PollSite           = $null
-        InstallSite        = $null
-        ElapsedMs          = 0
+        Module            = 'BlockSilentUpdate'
+        DisplayName       = 'Block Auto-Updates (Startup & Background)'
+        Status            = 'Unknown'   # Unpatched | Patched | Partial | NotFound | Ambiguous
+        Reason            = ''
+        CheckMatchCount   = 0
+        LegacyMarkerCount = 0
+        CheckSite         = $null
+        LegacySpans       = @()
+        ElapsedMs         = 0
     }
 
-    $tagEsc = [regex]::Escape($TAG_NO_SILENT_UPD)
+    $newTagEsc = [regex]::Escape($TAG_NO_UPDATE)
+    $oldTagEsc = [regex]::Escape($TAG_NO_SILENT_UPD)
 
-    # Site A: startPollingUpdateCheck() anchored on "[Updater] startPollingUpdateCheck" + "startPreDownload()" + "setInterval("
-    $pollOffsets = @(Find-AllLiteralOffsets -Text $Text -Needle '[Updater] startPollingUpdateCheck')
-    $rePollHdr   = New-Object System.Text.RegularExpressions.Regex(
-        "startPollingUpdateCheck\s*\(\s*\)\s*\{(?<existingTag>$tagEsc\s*return\s*;)?",
+    # Primary Site: async checkUpdate(...) anchored on:
+    #   "live_studio_upgrade_windows" + "[Updater] checkForUpdates from settings" + "startPollingUpdateCheck"
+    $cfgOffsets = @(Find-AllLiteralOffsets -Text $Text -Needle 'live_studio_upgrade_windows')
+    $reCheckHdr = New-Object System.Text.RegularExpressions.Regex(
+        "async\s+checkUpdate\s*\([^()]{0,60}\)\s*(?<bodyOpen>\{)(?<existingTag>$newTagEsc\s*return\s*!1\s*;)?",
         [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
     )
-    $pollHits = @{}
-    foreach ($off in $pollOffsets) {
-        $wStart = [Math]::Max(0, $off - 160)
-        $wEnd   = [Math]::Min($Text.Length, $off + 360)
+
+    $checkHits = @{}
+    foreach ($off in $cfgOffsets) {
+        $wStart = [Math]::Max(0, $off - 2400)
+        $wEnd   = [Math]::Min($Text.Length, $off + 1800)
         $win    = $Text.Substring($wStart, $wEnd - $wStart)
-        if ($win.IndexOf('startPreDownload', [System.StringComparison]::Ordinal) -lt 0) { continue }
-        if ($win.IndexOf('setInterval', [System.StringComparison]::Ordinal) -lt 0) { continue }
+        if ($win.IndexOf('[Updater] checkForUpdates from settings', [System.StringComparison]::Ordinal) -lt 0) { continue }
+        if ($win.IndexOf('startPollingUpdateCheck', [System.StringComparison]::Ordinal) -lt 0) { continue }
 
         $preWin = $Text.Substring($wStart, $off - $wStart)
-        $ms     = $rePollHdr.Matches($preWin)
-        if ($ms.Count -gt 0) {
-            $m      = $ms[$ms.Count - 1]
-            $braceP = $wStart + $m.Index + $m.Value.IndexOf('{') + 1
-            $tagGrp = $m.Groups['existingTag']
-            if (-not $pollHits.ContainsKey($braceP)) {
-                $isPatched = $tagGrp.Success
-                $insText   = "${TAG_NO_SILENT_UPD}return;"
-                $ctxStart  = [Math]::Max(0, $wStart + $m.Index - 8)
-                $ctxEnd    = [Math]::Min($Text.Length, $braceP + $(if ($isPatched) { $tagGrp.Length + 34 } else { 34 }))
-                $ctxBefore = Format-CompactContext -Text $Text -Start $ctxStart -End $ctxEnd
-                $ctxAfter  = if ($isPatched) {
-                    $ctxBefore
-                }
-                else {
-                    $rel = $braceP - $ctxStart
-                    ($Text.Substring($ctxStart, $rel) + $insText + $Text.Substring($braceP, $ctxEnd - $braceP)) -replace "[\r\n\t]+", ' '
-                }
-                $pollHits[$braceP] = [pscustomobject]@{
-                    Name          = 'startPollingUpdateCheck'
-                    InsertStart   = $braceP
-                    TagLength     = if ($isPatched) { $tagGrp.Length } else { 0 }
-                    InsertText    = $insText
-                    IsPatched     = $isPatched
-                    ContextBefore = $ctxBefore
-                    ContextAfter  = $ctxAfter
-                }
-            }
-        }
-    }
+        $ms     = $reCheckHdr.Matches($preWin)
+        if ($ms.Count -eq 0) { continue }
 
-    # Site B: async silentInstall(<p>) cross-validated with app_shell_cache_8311 & customArgs:[<p>?"--back-update":"--front-update"]
-    $backOffsets = @(Find-AllLiteralOffsets -Text $Text -Needle '--back-update')
-    $reCustomArg = New-Object System.Text.RegularExpressions.Regex(
-        "customArgs\s*:\s*\[\s*(?<bgParam>$idPat)\s*\?\s*[`"']--back-update[`"']\s*:\s*[`"']--front-update[`"']\s*\]",
-        [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
-    )
-    $reSilentHdr = New-Object System.Text.RegularExpressions.Regex(
-        "async\s+silentInstall\s*\(\s*(?<sigParam>$idPat)\s*\)\s*\{(?<existingTag>$tagEsc\s*if\s*\(\s*\k<sigParam>\s*\)\s*return\s*;)?",
-        [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
-    )
-
-    $installHits = @{}
-    foreach ($off in $backOffsets) {
-        $wStart = [Math]::Max(0, $off - 1050)
-        $wEnd   = [Math]::Min($Text.Length, $off + 120)
-        $win    = $Text.Substring($wStart, $wEnd - $wStart)
-        if ($win.IndexOf('--front-update', [System.StringComparison]::Ordinal) -lt 0) { continue }
-        if ($win.IndexOf('app_shell_cache_8311', [System.StringComparison]::Ordinal) -lt 0) { continue }
-
-        $mArg = $reCustomArg.Match($win)
-        if (-not $mArg.Success) { continue }
-        $bgParam = $mArg.Groups['bgParam'].Value
-
-        $preWin = $Text.Substring($wStart, $off - $wStart)
-        $hdrMs  = $reSilentHdr.Matches($preWin)
-        if ($hdrMs.Count -eq 0) { continue }
-
-        $m = $hdrMs[$hdrMs.Count - 1]
-        if ($m.Groups['sigParam'].Value -cne $bgParam) { continue }
-
-        $braceP = $wStart + $m.Index + $m.Value.IndexOf('{') + 1
+        $m      = $ms[$ms.Count - 1]
+        $braceP = $wStart + $m.Groups['bodyOpen'].Index + 1
         $tagGrp = $m.Groups['existingTag']
-        if (-not $installHits.ContainsKey($braceP)) {
+        if (-not $checkHits.ContainsKey($braceP)) {
             $isPatched = $tagGrp.Success
-            $insText   = "${TAG_NO_SILENT_UPD}if($bgParam)return;"
+            $insText   = "${TAG_NO_UPDATE}return!1;"
             $ctxStart  = [Math]::Max(0, $wStart + $m.Index - 8)
-            $ctxEnd    = [Math]::Min($Text.Length, $braceP + $(if ($isPatched) { $tagGrp.Length + 34 } else { 34 }))
+            $ctxEnd    = [Math]::Min($Text.Length, $braceP + $(if ($isPatched) { $tagGrp.Length + 36 } else { 36 }))
             $ctxBefore = Format-CompactContext -Text $Text -Start $ctxStart -End $ctxEnd
             $ctxAfter  = if ($isPatched) {
                 $ctxBefore
@@ -1545,9 +1501,8 @@ function Analyze-ModuleBlockSilentUpdate {
                 $rel = $braceP - $ctxStart
                 ($Text.Substring($ctxStart, $rel) + $insText + $Text.Substring($braceP, $ctxEnd - $braceP)) -replace "[\r\n\t]+", ' '
             }
-            $installHits[$braceP] = [pscustomobject]@{
-                Name          = "silentInstall($bgParam)"
-                ParamName     = $bgParam
+            $checkHits[$braceP] = [pscustomobject]@{
+                Name          = 'checkUpdate'
                 InsertStart   = $braceP
                 TagLength     = if ($isPatched) { $tagGrp.Length } else { 0 }
                 InsertText    = $insText
@@ -1558,38 +1513,73 @@ function Analyze-ModuleBlockSilentUpdate {
         }
     }
 
-    $pArr                     = @($pollHits.Values | Sort-Object InsertStart)
-    $iArr                     = @($installHits.Values | Sort-Object InsertStart)
-    $report.PollMatchCount    = $pArr.Count
-    $report.InstallMatchCount = $iArr.Count
+    # Scan for any legacy v2.0.0/v2.0.1 /*TTLS_FIX_NO_SILENT_UPDATE*/ markers for clean migration/removal
+    $legacyList       = New-Object System.Collections.Generic.List[object]
+    $unknownLegacyCnt = 0
+    $oldOffsets       = @(Find-AllLiteralOffsets -Text $Text -Needle $TAG_NO_SILENT_UPD)
+    $reLegacySnippet  = New-Object System.Text.RegularExpressions.Regex(
+        "\G$oldTagEsc\s*(?:return\s*;|if\s*\(\s*$idPat\s*\)\s*return\s*;)",
+        [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+    )
+    foreach ($lo in $oldOffsets) {
+        $lm = $reLegacySnippet.Match($Text, $lo)
+        if ($lm.Success) {
+            $ctxStart  = [Math]::Max(0, $lo - 26)
+            $ctxEnd    = [Math]::Min($Text.Length, $lo + $lm.Length + 28)
+            $rel       = $lo - $ctxStart
+            $ctxBefore = Format-CompactContext -Text $Text -Start $ctxStart -End $ctxEnd
+            $ctxAfter  = ($Text.Substring($ctxStart, $rel) + $Text.Substring($lo + $lm.Length, $ctxEnd - ($lo + $lm.Length))) -replace "[\r\n\t]+", ' '
+            $legacyList.Add([pscustomobject]@{
+                Name          = 'legacy_v20_silent_update_marker'
+                Start         = $lo
+                Length        = $lm.Length
+                ContextBefore = $ctxBefore
+                ContextAfter  = $ctxAfter
+            })
+        }
+        else {
+            $unknownLegacyCnt++
+        }
+    }
+
+    $cArr                     = @($checkHits.Values | Sort-Object InsertStart)
+    $report.CheckMatchCount   = $cArr.Count
+    $report.LegacyMarkerCount = $legacyList.Count
+    $report.LegacySpans       = $legacyList.ToArray()
     $report.ElapsedMs         = $sw.ElapsedMilliseconds
 
-    if ($pArr.Count -eq 0 -or $iArr.Count -eq 0) {
-        $report.Status = 'NotFound'
-        $report.Reason = "Could not locate both silent-update sites (startPollingUpdateCheck=$($pArr.Count), silentInstall=$($iArr.Count))."
-        return [pscustomobject]$report
-    }
-    if ($pArr.Count -gt 1 -or $iArr.Count -gt 1) {
+    if ($unknownLegacyCnt -gt 0) {
         $report.Status = 'Ambiguous'
-        $report.Reason = "Multiple silent-update sites matched (startPollingUpdateCheck=$($pArr.Count), silentInstall=$($iArr.Count)). Strict unique match (1 each) required."
+        $report.Reason = "Found $unknownLegacyCnt unrecognized $TAG_NO_SILENT_UPD marker(s); refusing to edit automatically. Press [R] to restore stock backup."
+        return [pscustomobject]$report
+    }
+    if ($cArr.Count -eq 0) {
+        $report.Status = 'NotFound'
+        $report.Reason = "Could not locate UpdateService.checkUpdate() via 'live_studio_upgrade_windows' + '[Updater] checkForUpdates from settings' + 'startPollingUpdateCheck'."
+        return [pscustomobject]$report
+    }
+    if ($cArr.Count -gt 1) {
+        $posList       = ($cArr | ForEach-Object { "@$($_.InsertStart)" }) -join ', '
+        $report.Status = 'Ambiguous'
+        $report.Reason = "Found $($cArr.Count) matching UpdateService.checkUpdate() sites ($posList). Strict unique match (1) required."
         return [pscustomobject]$report
     }
 
-    $report.PollSite    = $pArr[0]
-    $report.InstallSite = $iArr[0]
-    $report.BgFlagParam = $iArr[0].ParamName
+    $report.CheckSite = $cArr[0]
+    $hasNew           = $cArr[0].IsPatched
+    $hasLegacy        = ($legacyList.Count -gt 0)
 
-    if ($pArr[0].IsPatched -and $iArr[0].IsPatched) {
+    if ($hasNew -and (-not $hasLegacy)) {
         $report.Status = 'Patched'
-        $report.Reason = "Background polling & --back-update silent install blocked (startup foreground --front-update preserved)."
+        $report.Reason = 'All automatic updates blocked at UpdateService.checkUpdate() (startup --front-update & 5-min background polling disabled).'
     }
-    elseif ((-not $pArr[0].IsPatched) -and (-not $iArr[0].IsPatched)) {
+    elseif ((-not $hasNew) -and (-not $hasLegacy)) {
         $report.Status = 'Unpatched'
-        $report.Reason = "Background polling & --back-update silent install are active (param='$($iArr[0].ParamName)')."
+        $report.Reason = 'Automatic startup (--front-update) & 5-min background updates are active.'
     }
     else {
         $report.Status = 'Partial'
-        $report.Reason = "Only 1 of 2 silent-update guards is active (poll=$($pArr[0].IsPatched), silentInstall=$($iArr[0].IsPatched))."
+        $report.Reason = "Legacy v2.0.x silent-only marker(s) detected ($($legacyList.Count)) - forced startup updates are NOT blocked yet. Toggle [3] ON to upgrade or OFF/[R] to remove."
     }
 
     return [pscustomobject]$report
@@ -1681,40 +1671,35 @@ function Invoke-TransformBundleInMemory {
         }
     }
 
-    # 3. Validate & plan BlockSilentUpdate
+    # 3. Validate & plan BlockAutoUpdate (checkUpdate short-circuit + legacy v2.0.x marker migration/cleanup)
     if ($null -ne $WantBlockSilentUpdate) {
         $m = $Analysis.BlockSilentUpdate
         if ($m.Status -notin @('Unpatched', 'Patched', 'Partial')) {
-            return [pscustomobject]@{ Success = $false; Reason = "BlockSilentUpdate anchor gate failed ($($m.Status)): $($m.Reason)" }
+            return [pscustomobject]@{ Success = $false; Reason = "BlockAutoUpdate anchor gate failed ($($m.Status)): $($m.Reason)" }
         }
         if ($WantBlockSilentUpdate -eq $true) {
-            if (-not $m.PollSite.IsPatched) {
-                $edits.Add([pscustomobject]@{ Start = $m.PollSite.InsertStart; Length = 0; Replacement = $m.PollSite.InsertText })
-                $diffs.Add([pscustomobject]@{ Heading = 'Module 3A - BlockSilentUpdate polling guard (ON):'; Before = $m.PollSite.ContextBefore; After = $m.PollSite.ContextAfter })
+            if (-not $m.CheckSite.IsPatched) {
+                $edits.Add([pscustomobject]@{ Start = $m.CheckSite.InsertStart; Length = 0; Replacement = $m.CheckSite.InsertText })
+                $diffs.Add([pscustomobject]@{ Heading = 'Module 3 - BlockAutoUpdate checkUpdate() guard (ON):'; Before = $m.CheckSite.ContextBefore; After = $m.CheckSite.ContextAfter })
             }
-            if (-not $m.InstallSite.IsPatched) {
-                $edits.Add([pscustomobject]@{ Start = $m.InstallSite.InsertStart; Length = 0; Replacement = $m.InstallSite.InsertText })
-                $diffs.Add([pscustomobject]@{ Heading = "Module 3B - BlockSilentUpdate --back-update guard ($($m.InstallSite.Name)) (ON):"; Before = $m.InstallSite.ContextBefore; After = $m.InstallSite.ContextAfter })
+            foreach ($leg in @($m.LegacySpans)) {
+                $edits.Add([pscustomobject]@{ Start = $leg.Start; Length = $leg.Length; Replacement = '' })
+                $diffs.Add([pscustomobject]@{ Heading = 'Module 3 - Migrate/strip legacy v2.0.x silent-only marker:'; Before = $leg.ContextBefore; After = $leg.ContextAfter })
             }
         }
         elseif ($WantBlockSilentUpdate -eq $false) {
-            if ($m.PollSite.IsPatched) {
-                $p        = $m.PollSite
-                $ctxStart = [Math]::Max(0, $p.InsertStart - 28)
-                $ctxEnd   = [Math]::Min($Text.Length, $p.InsertStart + $p.TagLength + 34)
-                $relIdx   = $p.InsertStart - $ctxStart
-                $afterCtx = ($Text.Substring($ctxStart, $relIdx) + $Text.Substring($p.InsertStart + $p.TagLength, $ctxEnd - ($p.InsertStart + $p.TagLength))) -replace "[\r\n\t]+", ' '
-                $edits.Add([pscustomobject]@{ Start = $p.InsertStart; Length = $p.TagLength; Replacement = '' })
-                $diffs.Add([pscustomobject]@{ Heading = 'Module 3A - BlockSilentUpdate polling guard (OFF):'; Before = $p.ContextBefore; After = $afterCtx })
+            if ($m.CheckSite.IsPatched) {
+                $c        = $m.CheckSite
+                $ctxStart = [Math]::Max(0, $c.InsertStart - 26)
+                $ctxEnd   = [Math]::Min($Text.Length, $c.InsertStart + $c.TagLength + 36)
+                $relIdx   = $c.InsertStart - $ctxStart
+                $afterCtx = ($Text.Substring($ctxStart, $relIdx) + $Text.Substring($c.InsertStart + $c.TagLength, $ctxEnd - ($c.InsertStart + $c.TagLength))) -replace "[\r\n\t]+", ' '
+                $edits.Add([pscustomobject]@{ Start = $c.InsertStart; Length = $c.TagLength; Replacement = '' })
+                $diffs.Add([pscustomobject]@{ Heading = 'Module 3 - BlockAutoUpdate checkUpdate() guard (OFF):'; Before = $c.ContextBefore; After = $afterCtx })
             }
-            if ($m.InstallSite.IsPatched) {
-                $s        = $m.InstallSite
-                $ctxStart = [Math]::Max(0, $s.InsertStart - 26)
-                $ctxEnd   = [Math]::Min($Text.Length, $s.InsertStart + $s.TagLength + 34)
-                $relIdx   = $s.InsertStart - $ctxStart
-                $afterCtx = ($Text.Substring($ctxStart, $relIdx) + $Text.Substring($s.InsertStart + $s.TagLength, $ctxEnd - ($s.InsertStart + $s.TagLength))) -replace "[\r\n\t]+", ' '
-                $edits.Add([pscustomobject]@{ Start = $s.InsertStart; Length = $s.TagLength; Replacement = '' })
-                $diffs.Add([pscustomobject]@{ Heading = "Module 3B - BlockSilentUpdate --back-update guard ($($s.Name)) (OFF):"; Before = $s.ContextBefore; After = $afterCtx })
+            foreach ($leg in @($m.LegacySpans)) {
+                $edits.Add([pscustomobject]@{ Start = $leg.Start; Length = $leg.Length; Replacement = '' })
+                $diffs.Add([pscustomobject]@{ Heading = 'Module 3 - Remove legacy v2.0.x silent-only marker:'; Before = $leg.ContextBefore; After = $leg.ContextAfter })
             }
         }
     }
@@ -2271,15 +2256,177 @@ function Clear-StaleCrashFlags {
     return $removed.ToArray()
 }
 
+function Get-LauncherUpdateState {
+    param([string]$TargetBundlePath = '')
+
+    $state = [ordered]@{
+        Exists        = $false
+        Path          = $null
+        Valid         = $false
+        NeedUpdate    = $false
+        CurPath       = ''
+        NewPath       = ''
+        InstallerPath = ''
+        Error         = ''
+    }
+
+    $installRoot = Get-TTLSInstallRootFromBundlePath -Path $TargetBundlePath
+    if ([string]::IsNullOrWhiteSpace($installRoot)) {
+        return [pscustomobject]$state
+    }
+
+    $cfgPath = Join-Path -Path $installRoot -ChildPath 'launcher_config.json'
+    if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf -ErrorAction SilentlyContinue)) {
+        return [pscustomobject]$state
+    }
+
+    $state.Exists = $true
+    $state.Path   = $cfgPath
+    try {
+        $raw = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            $state.Error = 'File is empty.'
+            return [pscustomobject]$state
+        }
+        $cfg = $raw | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $cfg) {
+            $state.Error = 'Parsed JSON is null.'
+            return [pscustomobject]$state
+        }
+        $state.Valid = $true
+        if ($cfg.PSObject.Properties['need_update']) {
+            $state.NeedUpdate = ($cfg.need_update -eq $true)
+        }
+        if ($cfg.PSObject.Properties['cur_path'] -and $null -ne $cfg.cur_path) {
+            $state.CurPath = [string]$cfg.cur_path
+        }
+        if ($cfg.PSObject.Properties['new_path'] -and $null -ne $cfg.new_path) {
+            $state.NewPath = [string]$cfg.new_path
+        }
+        if ($cfg.PSObject.Properties['installer_path'] -and $null -ne $cfg.installer_path) {
+            $state.InstallerPath = [string]$cfg.installer_path
+        }
+    }
+    catch {
+        $state.Valid = $false
+        $state.Error = $_.Exception.Message
+    }
+
+    return [pscustomobject]$state
+}
+
+function Clear-StagedLauncherUpdate {
+    param([string]$TargetBundlePath = '')
+
+    $state = Get-LauncherUpdateState -TargetBundlePath $TargetBundlePath
+    if (-not $state.Exists) {
+        return [pscustomobject]@{ Action = 'None'; Reason = ''; BackupPath = $null; State = $state }
+    }
+    if (-not $state.Valid) {
+        return [pscustomobject]@{ Action = 'Warning'; Reason = "Could not parse launcher_config.json ($($state.Error))."; BackupPath = $null; State = $state }
+    }
+    if (-not $state.NeedUpdate) {
+        return [pscustomobject]@{ Action = 'None'; Reason = ''; BackupPath = $null; State = $state }
+    }
+
+    $cfgPath = $state.Path
+    try {
+        $bytes  = [System.IO.File]::ReadAllBytes($cfgPath)
+        $hasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+        $enc    = New-Object System.Text.UTF8Encoding($hasBom, $true)
+        $start  = if ($hasBom) { 3 } else { 0 }
+        $raw    = $enc.GetString($bytes, $start, $bytes.Length - $start)
+
+        $reNeed = New-Object System.Text.RegularExpressions.Regex('"need_update"\s*:\s*true', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+        $ms     = $reNeed.Matches($raw)
+        if ($ms.Count -ne 1) {
+            return [pscustomobject]@{
+                Action     = 'Warning'
+                Reason     = "Expected 1 'need_update: true' field in launcher_config.json (found $($ms.Count)); left untouched."
+                BackupPath = $null
+                State      = $state
+            }
+        }
+
+        $newRaw = $raw.Substring(0, $ms[0].Index) + '"need_update":false' + $raw.Substring($ms[0].Index + $ms[0].Length)
+
+        # Verify updated JSON in memory BEFORE touching disk
+        $checkObj = $newRaw | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $checkObj -or (-not $checkObj.PSObject.Properties['need_update']) -or ($checkObj.need_update -ne $false)) {
+            return [pscustomobject]@{
+                Action     = 'Warning'
+                Reason     = 'In-memory JSON verification of launcher_config.json failed; left untouched.'
+                BackupPath = $null
+                State      = $state
+            }
+        }
+        if ($checkObj.PSObject.Properties['cur_path'] -and ([string]$checkObj.cur_path -cne $state.CurPath)) {
+            return [pscustomobject]@{
+                Action     = 'Warning'
+                Reason     = 'cur_path mismatch during launcher_config.json verification; left untouched.'
+                BackupPath = $null
+                State      = $state
+            }
+        }
+
+        $bakPath = "$cfgPath.bak"
+        if (Test-Path -LiteralPath $bakPath -PathType Leaf) {
+            $stamp   = Get-Date -Format 'yyyyMMdd_HHmmss'
+            $bakPath = "$cfgPath.$stamp.bak"
+        }
+        [System.IO.File]::Copy($cfgPath, $bakPath, $false)
+
+        Write-BundleAtomic -Path $cfgPath -Text $newRaw -HasBom $hasBom
+
+        $afterState = Get-LauncherUpdateState -TargetBundlePath $TargetBundlePath
+        if (-not $afterState.Valid -or $afterState.NeedUpdate) {
+            [System.IO.File]::Copy($bakPath, $cfgPath, $true)
+            return [pscustomobject]@{
+                Action     = 'Warning'
+                Reason     = 'Post-write verification of launcher_config.json failed; restored backup.'
+                BackupPath = $bakPath
+                State      = $state
+            }
+        }
+
+        return [pscustomobject]@{
+            Action     = 'Cleared'
+            Reason     = "Reset need_update: true -> false in launcher_config.json (pending new_path='$($state.NewPath)')."
+            BackupPath = $bakPath
+            State      = $afterState
+        }
+    }
+    catch {
+        $msg = if (Test-IsUnauthorizedException -Exception $_.Exception) {
+            "Access denied resetting need_update in '$cfgPath'. Run RUN_TOOLKIT.bat as administrator to clear the staged update."
+        }
+        else {
+            "Could not reset staged update in '$cfgPath': $($_.Exception.Message)"
+        }
+        return [pscustomobject]@{ Action = 'Warning'; Reason = $msg; BackupPath = $null; State = $state }
+    }
+}
+
 function Show-DiagnosticsSummary {
     param(
         [string]$OverrideConfigDir = '',
+        [string]$TargetBundlePath = '',
         [switch]$Compact
     )
 
     $mime       = Get-JsonMimeStatus
     $staleFlags = @(Get-StaleCrashFlags)
     $health     = Get-TTStoreHealth -OverrideConfigDir $OverrideConfigDir
+
+    $launcherTarget = $TargetBundlePath
+    if ([string]::IsNullOrWhiteSpace($launcherTarget)) {
+        try {
+            $autoFound = @(Find-TTLSBundles)
+            if ($autoFound.Count -gt 0) { $launcherTarget = $autoFound[0].Path }
+        }
+        catch { }
+    }
+    $launcherState = Get-LauncherUpdateState -TargetBundlePath $launcherTarget
 
     if (-not $Compact) {
         Write-Host ''
@@ -2294,6 +2441,23 @@ function Show-DiagnosticsSummary {
     if (-not $Compact) {
         Write-Host ("      HKCU\.json            : {0}" -f $(if ($mime.HKCU.Value) { $mime.HKCU.Value } elseif ($mime.HKCU.KeyExists) { '<not set>' } else { '<key absent>' })) -ForegroundColor DarkGray
         Write-Host ("      HKLM\.json            : {0}" -f $(if ($mime.HKLM.Value) { $mime.HKLM.Value } elseif ($mime.HKLM.KeyExists) { '<not set>' } else { '<key absent>' })) -ForegroundColor DarkGray
+    }
+
+    if ($launcherState.Exists) {
+        if (-not $launcherState.Valid) {
+            Write-Host ("    Launcher Update Stage   : [WARN] launcher_config.json unreadable ({0})" -f $launcherState.Error) -ForegroundColor Yellow
+        }
+        elseif ($launcherState.NeedUpdate) {
+            $npText = if (-not [string]::IsNullOrWhiteSpace($launcherState.NewPath)) { "new_path='$($launcherState.NewPath)'" } else { 'pending swap' }
+            Write-Host ("    Launcher Update Stage   : [STAGED] need_update=true ({0})" -f $npText) -ForegroundColor Yellow
+            if (-not $Compact) {
+                Write-Host '                              (Launcher.exe will swap version folders on next launch! Toggle [3] ON to clear.)' -ForegroundColor DarkYellow
+            }
+        }
+        else {
+            $cpText = if (-not [string]::IsNullOrWhiteSpace($launcherState.CurPath)) { ", cur_path='$($launcherState.CurPath)'" } else { '' }
+            Write-Host ("    Launcher Update Stage   : [OK] Clear (need_update=false{0})" -f $cpText) -ForegroundColor Green
+        }
     }
 
     if ($staleFlags.Count -gt 0) {
@@ -2626,11 +2790,11 @@ function Invoke-CheckAction {
 
         $m3 = $analysis.BlockSilentUpdate
         Write-Host "  [Module 3 - BlockSilentUpdate] $($m3.Status): $($m3.Reason)" -ForegroundColor (Get-StatusColor $m3.Status)
-        Write-Host ("    Anchors: pollMatches={0}, silentInstallMatches={1}, bgParam={2}" -f $m3.PollMatchCount, $m3.InstallMatchCount, $(if ($m3.BgFlagParam) { $m3.BgFlagParam } else { '<none>' })) -ForegroundColor DarkGray
+        Write-Host ("    Anchors: checkUpdateMatches={0}, legacySilentMarkers={1}" -f $m3.CheckMatchCount, $m3.LegacyMarkerCount) -ForegroundColor DarkGray
 
         if (-not $SkipCompactDiag) {
             Write-Host ''
-            Show-DiagnosticsSummary -OverrideConfigDir $OverrideConfigDir -Compact
+            Show-DiagnosticsSummary -OverrideConfigDir $OverrideConfigDir -TargetBundlePath $Path -Compact
         }
 
         if ($m1.Status -in @('NotFound', 'Ambiguous')) {
@@ -2673,8 +2837,8 @@ function Invoke-ApplyModulesAction {
                 Write-Info '                     Gesture/Body Vibe Triggers). MediaSDK camera beauty filters & Go LIVE are unaffected.'
             }
             if ($WantBlockSilentUpdate -eq $true) {
-                Write-Info 'Note (BlockSilentUpdate): Blocks silent background polling & mid-session --back-update overwrites only;'
-                Write-Info '                          startup foreground updates (--front-update) still trigger normally.'
+                Write-Info 'Note (BlockAutoUpdate): Blocks BOTH forced startup updates (--front-update) and 5-min background'
+                Write-Info '                        polling (--back-update). Toggle [3] OFF or press [R] whenever you want to update.'
             }
         }
 
@@ -2702,13 +2866,33 @@ function Invoke-ApplyModulesAction {
         }
 
         if (-not $xform.Changed) {
+            $launcherResAlready = $null
+            if ($WantBlockSilentUpdate -eq $true) {
+                $launcherResAlready = Clear-StagedLauncherUpdate -TargetBundlePath $Path
+            }
             if ($Quiet) {
                 Write-Host ''
                 $alreadyMsg = if (-not [string]::IsNullOrWhiteSpace($AlreadySummary)) { $AlreadySummary } else { 'Already up to date.' }
                 Write-Ok $alreadyMsg
+                if ($null -ne $launcherResAlready) {
+                    if ($launcherResAlready.Action -eq 'Cleared') {
+                        Write-Info 'Cleared pre-staged pending update in launcher_config.json (backup saved).'
+                    }
+                    elseif ($launcherResAlready.Action -eq 'Warning') {
+                        Write-Warn $launcherResAlready.Reason
+                    }
+                }
             }
             else {
                 Write-Ok 'Requested module state is already applied. File and backup were NOT modified.'
+                if ($null -ne $launcherResAlready) {
+                    if ($launcherResAlready.Action -eq 'Cleared') {
+                        Write-Ok "$($launcherResAlready.Reason) Backup: $($launcherResAlready.BackupPath)"
+                    }
+                    elseif ($launcherResAlready.Action -eq 'Warning') {
+                        Write-Warn $launcherResAlready.Reason
+                    }
+                }
             }
             return 0
         }
@@ -2751,6 +2935,12 @@ function Invoke-ApplyModulesAction {
             return 1
         }
 
+        # If enabling BlockAutoUpdate, also clear any already-staged need_update=true in launcher_config.json
+        $launcherRes = $null
+        if ($WantBlockSilentUpdate -eq $true) {
+            $launcherRes = Clear-StagedLauncherUpdate -TargetBundlePath $Path
+        }
+
         if ($Quiet) {
             Write-Host ''
             if (-not [string]::IsNullOrWhiteSpace($ActionSummary)) {
@@ -2770,15 +2960,23 @@ function Invoke-ApplyModulesAction {
                 }
                 if ($null -ne $WantBlockSilentUpdate) {
                     if ($WantBlockSilentUpdate) {
-                        Write-Ok 'Block Silent Background Updates turned ON. (Normal startup updates still work)'
+                        Write-Ok 'Block Auto-Updates turned ON. (Forced startup & background updates blocked; toggle OFF to update)'
                     }
                     else {
-                        Write-Ok 'Block Silent Background Updates turned OFF.'
+                        Write-Ok 'Block Auto-Updates turned OFF. (TTLS will check for updates normally on launch)'
                     }
                 }
             }
             if ($bakRes.CreatedNew) {
                 Write-Info 'Original file backed up automatically.'
+            }
+            if ($null -ne $launcherRes) {
+                if ($launcherRes.Action -eq 'Cleared') {
+                    Write-Info 'Cleared pre-staged pending update in launcher_config.json (backup saved).'
+                }
+                elseif ($launcherRes.Action -eq 'Warning') {
+                    Write-Warn $launcherRes.Reason
+                }
             }
             return 0
         }
@@ -2793,6 +2991,14 @@ function Invoke-ApplyModulesAction {
         Write-Host "  Current  SHA-256 : $($afterBundle.Sha256)" -ForegroundColor Green
         if ($bakRes.BakPath) {
             Write-Host "  Stock .bak path  : $($bakRes.BakPath)" -ForegroundColor Gray
+        }
+        if ($null -ne $launcherRes) {
+            if ($launcherRes.Action -eq 'Cleared') {
+                Write-Ok "$($launcherRes.Reason) Backup: $($launcherRes.BackupPath)"
+            }
+            elseif ($launcherRes.Action -eq 'Warning') {
+                Write-Warn $launcherRes.Reason
+            }
         }
         Write-Host ''
         Write-Info 'Tip: Use TTLS''s built-in "Turn Off LIVE Preview" button (or minimize the main window) while gaming for lowest GPU queue latency.'
@@ -3182,7 +3388,7 @@ try {
 
         if ($hasDiagAction) {
             if ($Diagnostics) {
-                Show-DiagnosticsSummary -OverrideConfigDir $ConfigDir
+                Show-DiagnosticsSummary -OverrideConfigDir $ConfigDir -TargetBundlePath $resolvedPath
             }
             if ($FixJsonMime) {
                 $r = Invoke-FixJsonMimeAction -OverrideConfigDir $ConfigDir
@@ -3273,7 +3479,7 @@ try {
         Write-Host '  PATCHES (press key to toggle ON / OFF):' -ForegroundColor Cyan
         Write-DashboardBadgeRow -Key '1' -Badge $b1.Text -BadgeColor $b1.Color -Title '60s Lag/Freeze Fix             ' -Description 'Stops 1-min stutter spikes'
         Write-DashboardBadgeRow -Key '2' -Badge $b2.Text -BadgeColor $b2.Color -Title 'Stop AI Process (AISDK)        ' -Description 'Cuts GPU spikes (disables Auto-Bleep/Gestures)'
-        Write-DashboardBadgeRow -Key '3' -Badge $b3.Text -BadgeColor $b3.Color -Title 'Block Silent Background Updates' -Description 'Stops hidden mid-session updates'
+        Write-DashboardBadgeRow -Key '3' -Badge $b3.Text -BadgeColor $b3.Color -Title 'Block Auto-Updates             ' -Description 'Stops forced startup & background updates'
         Write-DashboardBadgeRow -Key 'A' -Badge ''       -BadgeColor 'Gray'    -Title 'Apply All 3 Fixes at once'
         Write-DashboardBadgeRow -Key 'R' -Badge ''       -BadgeColor 'Gray'    -Title 'Undo All Fixes                 ' -Description 'Restore original stock file'
         Write-Host ''
@@ -3323,7 +3529,7 @@ try {
             }
             '3' {
                 if (-not $b3.Available) {
-                    Write-Warn ("Block Silent Background Updates is unavailable on this file: {0}" -f $(if ($null -ne $liveAnalysis) { $liveAnalysis.BlockSilentUpdate.Reason } else { 'bundle unreadable' }))
+                    Write-Warn ("Block Auto-Updates is unavailable on this file: {0}" -f $(if ($null -ne $liveAnalysis) { $liveAnalysis.BlockSilentUpdate.Reason } else { 'bundle unreadable' }))
                 }
                 else {
                     $want = ($liveAnalysis.BlockSilentUpdate.Status -ne 'Patched')
@@ -3355,7 +3561,7 @@ try {
             }
             '7' {
                 [void](Invoke-CheckAction -Path $targetPath -OverrideConfigDir $ConfigDir -SkipCompactDiag)
-                Show-DiagnosticsSummary -OverrideConfigDir $ConfigDir
+                Show-DiagnosticsSummary -OverrideConfigDir $ConfigDir -TargetBundlePath $targetPath
                 Wait-InteractiveReturn
                 if (Clear-InteractiveScreen) { Write-Banner }
             }
